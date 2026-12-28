@@ -46,7 +46,7 @@ v3 변경 사항 (문제: "검색결과 40건 → 날짜필터 0건" 재발 이�
 역할:
 - 뉴스 검색 (Tavily Search API 기본 사용, 다른 검색 API로 교체 가능하도록 추상화)
 - 날짜 필터 (Asia/Seoul 기준 전일 00:00~23:59:59) — API 자체 날짜 필터(Tavily의
-  `days` 파라미터)와 파이썬 내부 날짜 필터를 모두 사용한다 (이중 검증).
+  날짜 범위 파라미터)와 파이썬 내부 날짜 필터를 모두 사용한다 (이중 검증).
 - 출처 우선순위 적용 (공식기관 > 주요 언론 > 기타)
 - 중복 제거 (URL 기준 1차, 정규화된 제목 기준 2차)
 - 제목/URL/날짜/출처 정규화
@@ -428,13 +428,13 @@ def _normalize_article(raw: dict, category: str) -> dict:
 # 검색 API 호출부 (Tavily 기본, 다른 서비스로 교체 가능하도록 함수만 분리)
 # ---------------------------------------------------------------------------
 
-def _call_search_api(query: str, timeout: int) -> list[dict]:
+def _call_search_api(query: str, target_date: datetime, timeout: int) -> list[dict]:
     """
     실제 검색 API 호출부.
 
     기본 구현은 Tavily Search API(https://tavily.com)를 사용한다. Tavily는
-    `topic="news"` + `days=N` 파라미터로 최근 N일 이내 뉴스만 필터링해 주는
-    자체 날짜 필터를 제공하며, 이 결과를 다시 `_parse_published_at` +
+    `topic="news"` + `start_date`/`end_date` 및 `filter_by_published_date`로
+    목표일 주변 날짜를 검색하고, 이 결과를 다시 `_parse_published_at` +
     `_within_target_day`로 한 번 더 검증한다(이중 날짜 필터 - 명세 4번).
 
     다른 검색 API로 교체하려면 이 함수 내부만 수정하면 되고, 이후 파이프라인
@@ -455,14 +455,17 @@ def _call_search_api(query: str, timeout: int) -> list[dict]:
 
     api_url = os.environ.get("SEARCH_API_URL", DEFAULT_TAVILY_URL)
 
+    # API 날짜 경계는 다음 날까지 지정하고, 최종 한국시간 하루는 Python에서 검증한다.
+    search_start = target_date.astimezone(SEOUL_TZ).date().isoformat()
+    search_end = (target_date.astimezone(SEOUL_TZ).date() + timedelta(days=1)).isoformat()
+
     payload = {
         "api_key": api_key,
         "query": query,
         "topic": "news",
-        # 목표일이 전일이므로 여유를 두고 최근 3일을 요청한 뒤, 파이썬 쪽에서
-        # Asia/Seoul 기준 정확한 하루로 다시 필터링한다 (API 날짜 필터의
-        # 시간대/경계 오차를 보정하기 위함).
-        "days": 3,
+        "start_date": search_start,
+        "end_date": search_end,
+        "filter_by_published_date": True,
         "max_results": RESULTS_PER_QUERY,
         "include_answer": False,
         "include_raw_content": False,
@@ -522,7 +525,7 @@ def fetch_news_for_date(target_date: datetime, timeout: int = 20) -> list[dict]:
         for query in queries:
             total_queries += 1
             try:
-                results = _call_search_api(query, timeout=timeout)
+                results = _call_search_api(query, target_date=target_date, timeout=timeout)
                 normalized_articles = [
                     _normalize_article(r, category) for r in results
                 ]
