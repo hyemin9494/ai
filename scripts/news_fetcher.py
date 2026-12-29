@@ -8,7 +8,7 @@ v4 변경 사항 (문제: 최종 후보 79건 전체가 그대로 Claude 프롬�
   그대로 Claude에 전달되는 문제가 있었다.
 - CATEGORY_CANDIDATE_CAPS(저축은행 8 / 국내금융정책 5 / 경제 4 / 금리 3 /
   환율 2 / 증시 4 / 국제 4, 합계 30)로 카테고리별 캡을 명확히 정하고,
-  `_candidate_score()`로 (1)공식기관 출처 (2)저축은행 직접 관련성
+  _candidate_score()로 (1)공식기관 출처 (2)저축은행 직접 관련성
   (3)금융시장 영향도 (4)최신성 (5)구체성 (6)중복 가능성으로 점수를 매겨
   카테고리별 상위 N건만 Claude에 전달하도록 변경했다.
 - "날짜필터 통과 → 중복제거 → Python 후보 축소" 각 단계의 건수를 모두
@@ -19,14 +19,14 @@ v3 변경 사항 (문제: "검색결과 40건 → 날짜필터 0건" 재발 이�
 뉴스 수집 전용 모듈 (명세 28번 항목, 그리고 "뉴스 2건만 수집되는 문제" 개선 요청 반영).
 
 v3 변경 사항 (문제: "검색결과 40건 → 날짜필터 0건" 재발 이슈 수정):
-- 근본 원인: 기존 `_parse_published_at`는 timezone 정보가 없는(naive)
+- 근본 원인: 기존 _parse_published_at는 timezone 정보가 없는(naive)
   published_date를 파싱에 성공해도 무조건 버렸다. 그런데 Tavily 검색 결과의
   published_date는 소스에 따라 "2026-08-11 09:00:00"처럼 timezone 정보가
   전혀 없는 형태로 오는 경우가 흔하고(특히 국내 언론사 메타데이터),
   이런 값이 검색 결과의 상당 부분(이번 사례는 전부)을 차지하면 날짜 필터
   이후 후보가 0건이 되는 문제가 발생했다.
 - 수정: timezone 정보가 없는 날짜는 Asia/Seoul(KST) 로컬 시각으로 간주하는
-  정책을 명시적으로 도입했다 (자세한 근거는 `_parse_published_at` 위쪽 주석
+  정책을 명시적으로 도입했다 (자세한 근거는 _parse_published_at 위쪽 주석
   참고). 아울러 RFC822/ISO8601(공백·T 구분 모두)/날짜만 있는 값(".", "-", "/"
   구분 모두)/Unix epoch까지 폭넓게 인식하도록 파서를 보강했다.
 - 디버그: 날짜 필터링 전/후 건수와, 제외된 기사가 "published_date 없음 /
@@ -46,7 +46,7 @@ v3 변경 사항 (문제: "검색결과 40건 → 날짜필터 0건" 재발 이�
 역할:
 - 뉴스 검색 (Tavily Search API 기본 사용, 다른 검색 API로 교체 가능하도록 추상화)
 - 날짜 필터 (Asia/Seoul 기준 전일 00:00~23:59:59) — API 자체 날짜 필터(Tavily의
-  날짜 범위 파라미터)와 파이썬 내부 날짜 필터를 모두 사용한다 (이중 검증).
+  days 파라미터)와 파이썬 내부 날짜 필터를 모두 사용한다 (이중 검증).
 - 출처 우선순위 적용 (공식기관 > 주요 언론 > 기타)
 - 중복 제거 (URL 기준 1차, 정규화된 제목 기준 2차)
 - 제목/URL/날짜/출처 정규화
@@ -196,10 +196,8 @@ IMPACT_KEYWORDS = [
     "PF", "M&A", "BIS", "규제", "정책", "충당금", "NPL", "유동성", "예대율",
 ]
 
-
 class NewsFetchError(RuntimeError):
     """뉴스 수집 실패를 나타내는 예외."""
-
 
 # ---------------------------------------------------------------------------
 # 정규화 / 우선순위 유틸
@@ -213,7 +211,6 @@ def _source_priority(source_name: str) -> int:
         return 1
     return 2
 
-
 def _guess_source_from_url(url: str) -> str | None:
     try:
         domain = urlparse(url).netloc.lower()
@@ -225,7 +222,6 @@ def _guess_source_from_url(url: str) -> str | None:
             return name
     return None
 
-
 def _is_naver_blog_url(url: str) -> bool:
     """네이버 블로그(blog.naver.com) URL인지 확인한다."""
     try:
@@ -235,11 +231,9 @@ def _is_naver_blog_url(url: str) -> bool:
 
     return host == "blog.naver.com" or host.endswith(".blog.naver.com")
 
-
 def _normalize_title_key(title: str) -> str:
     """중복 제거용 제목 정규화: 공백/기호 제거 + 소문자화."""
     return re.sub(r"[\s\W]+", "", title).lower()
-
 
 def _recency_hour(article: dict) -> int:
     """published_at("YYYY-MM-DD HH:MM")에서 시각(0~23)만 추출한다. 실패 시 0."""
@@ -248,7 +242,6 @@ def _recency_hour(article: dict) -> int:
         return int(published_at.split(" ")[1].split(":")[0])
     except (IndexError, ValueError):
         return 0
-
 
 def _candidate_score(article: dict, category: str) -> float:
     """
@@ -294,7 +287,6 @@ def _candidate_score(article: dict, category: str) -> float:
 
     return score
 
-
 # ---------------------------------------------------------------------------
 # timezone 정보 없는(naive) published_date 처리 정책 (명세 5번)
 #
@@ -325,7 +317,6 @@ def _candidate_score(article: dict, category: str) -> float:
 _ISO_LIKE_DATE_ONLY_RE = re.compile(r"^(\d{4})[.\-/](\d{2})[.\-/](\d{2})$")
 _UNIX_EPOCH_SECONDS_RE = re.compile(r"^\d{10}$")
 _UNIX_EPOCH_MILLIS_RE = re.compile(r"^\d{13}$")
-
 
 def _parse_published_at(raw: str) -> tuple[datetime | None, str]:
     """
@@ -397,7 +388,6 @@ def _parse_published_at(raw: str) -> tuple[datetime | None, str]:
 
     return None, "parse_failed"
 
-
 def _within_target_day(dt: datetime | None, target_date: datetime) -> bool:
     if dt is None:
         return False
@@ -405,7 +395,6 @@ def _within_target_day(dt: datetime | None, target_date: datetime) -> bool:
     day_start = target_date.replace(hour=0, minute=0, second=0, microsecond=0)
     day_end = day_start + timedelta(days=1)
     return day_start <= dt_seoul < day_end
-
 
 def _normalize_article(raw: dict, category: str) -> dict:
     title = (raw.get("title") or "").strip()
@@ -423,19 +412,22 @@ def _normalize_article(raw: dict, category: str) -> dict:
         "category": category,
     }
 
-
 # ---------------------------------------------------------------------------
 # 검색 API 호출부 (Tavily 기본, 다른 서비스로 교체 가능하도록 함수만 분리)
 # ---------------------------------------------------------------------------
 
-def _call_search_api(query: str, target_date: datetime, timeout: int) -> list[dict]:
+def _call_search_api(
+    query: str,
+    timeout: int,
+    target_date: datetime,
+) -> list[dict]:
     """
     실제 검색 API 호출부.
 
     기본 구현은 Tavily Search API(https://tavily.com)를 사용한다. Tavily는
-    `topic="news"` + `start_date`/`end_date` 및 `filter_by_published_date`로
-    목표일 주변 날짜를 검색하고, 이 결과를 다시 `_parse_published_at` +
-    `_within_target_day`로 한 번 더 검증한다(이중 날짜 필터 - 명세 4번).
+    topic="news" + days=N 파라미터로 최근 N일 이내 뉴스만 필터링해 주는
+    자체 날짜 필터를 제공하며, 이 결과를 다시 _parse_published_at +
+    _within_target_day로 한 번 더 검증한다(이중 날짜 필터 - 명세 4번).
 
     다른 검색 API로 교체하려면 이 함수 내부만 수정하면 되고, 이후 파이프라인
     (정규화/날짜 필터/중복 제거/우선순위 정렬)은 그대로 재사용할 수 있다.
@@ -455,17 +447,18 @@ def _call_search_api(query: str, target_date: datetime, timeout: int) -> list[di
 
     api_url = os.environ.get("SEARCH_API_URL", DEFAULT_TAVILY_URL)
 
-    # API 날짜 경계는 다음 날까지 지정하고, 최종 한국시간 하루는 Python에서 검증한다.
-    search_start = target_date.astimezone(SEOUL_TZ).date().isoformat()
-    search_end = (target_date.astimezone(SEOUL_TZ).date() + timedelta(days=1)).isoformat()
-
     payload = {
         "api_key": api_key,
         "query": query,
         "topic": "news",
-        "start_date": search_start,
-        "end_date": search_end,
-        "filter_by_published_date": True,
+        # 목표 날짜 전후로 여유를 두고 검색한 뒤,
+        # Python에서 Asia/Seoul 기준 정확한 목표일만 필터링한다.
+        "start_date": (
+            target_date - timedelta(days=1)
+        ).strftime("%Y-%m-%d"),
+        "end_date": (
+            target_date + timedelta(days=1)
+        ).strftime("%Y-%m-%d"),
         "max_results": RESULTS_PER_QUERY,
         "include_answer": False,
         "include_raw_content": False,
@@ -492,7 +485,6 @@ def _call_search_api(query: str, target_date: datetime, timeout: int) -> list[di
     # 다른 서비스 사용 시 이 부분만 맞춰 수정하면 된다.
     results = data.get("results") or data.get("articles") or []
     return [r for r in results if isinstance(r, dict)]
-
 
 # ---------------------------------------------------------------------------
 # 메인 엔트리
@@ -525,7 +517,11 @@ def fetch_news_for_date(target_date: datetime, timeout: int = 20) -> list[dict]:
         for query in queries:
             total_queries += 1
             try:
-                results = _call_search_api(query, target_date=target_date, timeout=timeout)
+                results = _call_search_api(
+                    query,
+                    timeout=timeout,
+                    target_date=target_date,
+                )
                 normalized_articles = [
                     _normalize_article(r, category) for r in results
                 ]
