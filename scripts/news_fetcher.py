@@ -63,6 +63,7 @@ import re
 import urllib.request
 import urllib.error
 import urllib.parse
+from collections import Counter
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from urllib.parse import urlparse
@@ -427,10 +428,8 @@ def _call_search_api(
     """
     실제 검색 API 호출부.
 
-    기본 구현은 Tavily Search API(https://tavily.com)를 사용한다. Tavily는
-    topic="news" + days=N 파라미터로 최근 N일 이내 뉴스만 필터링해 주는
-    자체 날짜 필터를 제공하며, 이 결과를 다시 _parse_published_at +
-    _within_target_day로 한 번 더 검증한다(이중 날짜 필터 - 명세 4번).
+    Tavily 뉴스 검색어에 기준일을 넣고 발행일 범위 필터를 적용한다.
+    응답은 _parse_published_at과 _within_target_day로 한국시간 기준 재검증한다.
 
     다른 검색 API로 교체하려면 이 함수 내부만 수정하면 되고, 이후 파이프라인
     (정규화/날짜 필터/중복 제거/우선순위 정렬)은 그대로 재사용할 수 있다.
@@ -452,8 +451,9 @@ def _call_search_api(
 
     payload = {
         "api_key": api_key,
-        "query": query,
+        "query": f"{query} {target_date:%Y-%m-%d}",
         "topic": "news",
+        "filter_by_published_date": True,
         # 목표 날짜 전후로 여유를 두고 검색한 뒤,
         # Python에서 Asia/Seoul 기준 정확한 목표일만 필터링한다.
         "start_date": (
@@ -571,6 +571,8 @@ def fetch_news_for_date(target_date: datetime, timeout: int = 20) -> list[dict]:
         "날짜 범위 밖": 0,
     }
     kept_total = 0
+    # 날짜를 해석할 수 있는 검색 결과를 한국시간으로 집계한다. 중복 제거 전 기준이다.
+    date_counts: Counter[str] = Counter()
 
     for category in raw_by_category:
         filtered = []
@@ -589,6 +591,7 @@ def fetch_news_for_date(target_date: datetime, timeout: int = 20) -> list[dict]:
                 continue
 
             # reason == "ok" 또는 "ok_assumed_seoul" (parsed_dt는 not None)
+            date_counts[parsed_dt.astimezone(SEOUL_TZ).date().isoformat()] += 1
             if not _within_target_day(parsed_dt, target_date):
                 exclusion_reasons["날짜 범위 밖"] += 1
                 continue
@@ -604,6 +607,11 @@ def fetch_news_for_date(target_date: datetime, timeout: int = 20) -> list[dict]:
         print(f"[news_fetcher] [{category}] 날짜필터 {len(raw_by_category[category])}건 → {len(filtered)}건")
         raw_by_category[category] = filtered
 
+    date_counts.setdefault(target_date.date().isoformat(), 0)
+    print(
+        "[news_fetcher] 날짜별 수집 건수 (KST, 날짜필터·중복제거 전): "
+        + ", ".join(f"{day} {count}건" for day, count in sorted(date_counts.items()))
+    )
     print(
         f"[news_fetcher] 날짜필터 후: 실제 전일({target_date.strftime('%Y-%m-%d')}) 뉴스 "
         f"{kept_total}건 (검색결과 {raw_total}건 중)"
