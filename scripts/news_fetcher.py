@@ -159,6 +159,8 @@ CATEGORY_PRIORITY_ORDER = ["저축은행", "국내금융정책", "경제", "금�
 
 # 각 검색어당 요청할 결과 수.
 RESULTS_PER_QUERY = 6
+# 전일 필터 전에 두 분야의 검색 결과만 더 확보한다. 검색 횟수와 AI 전달 상한은 유지한다.
+RESULTS_BY_CATEGORY = {"저축은행": 10, "국내금융정책": 10}
 
 # ---------------------------------------------------------------------------
 # Claude 입력 토큰 절감을 위한 "Python 단계 후보 축소" (v4 추가)
@@ -420,6 +422,7 @@ def _call_search_api(
     query: str,
     timeout: int,
     target_date: datetime,
+    max_results: int = RESULTS_PER_QUERY,
 ) -> list[dict]:
     """
     실제 검색 API 호출부.
@@ -459,7 +462,7 @@ def _call_search_api(
         "end_date": (
             target_date + timedelta(days=1)
         ).strftime("%Y-%m-%d"),
-        "max_results": RESULTS_PER_QUERY,
+        "max_results": max_results,
         "include_answer": False,
         "include_raw_content": False,
     }
@@ -521,6 +524,7 @@ def fetch_news_for_date(target_date: datetime, timeout: int = 20) -> list[dict]:
                     query,
                     timeout=timeout,
                     target_date=target_date,
+                    max_results=RESULTS_BY_CATEGORY.get(category, RESULTS_PER_QUERY),
                 )
                 normalized_articles = [
                     _normalize_article(r, category) for r in results
@@ -597,6 +601,7 @@ def fetch_news_for_date(target_date: datetime, timeout: int = 20) -> list[dict]:
             article["published_at"] = parsed_dt.astimezone(SEOUL_TZ).strftime("%Y-%m-%d %H:%M")
             filtered.append(article)
             kept_total += 1
+        print(f"[news_fetcher] [{category}] 날짜필터 {len(raw_by_category[category])}건 → {len(filtered)}건")
         raw_by_category[category] = filtered
 
     print(
@@ -690,4 +695,9 @@ def fetch_news_for_date(target_date: datetime, timeout: int = 20) -> list[dict]:
         count = sum(1 for a in final_candidates if a["category"] == cat)
         print(f"[news_fetcher]   - {cat}: {count}건")
 
+    for article in final_candidates:
+        print(
+            f"[news_fetcher] AI 전달 [{article['category']}] {article['published_at']} / "
+            f"{article['source']!r} / {article['title']!r}"
+        )
     return final_candidates
