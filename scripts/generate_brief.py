@@ -103,8 +103,8 @@ def format_news_for_prompt(articles: list[dict]) -> str:
     AI가 최종 보고서의 6개 하위 카테고리(저축은행 핵심 이슈/국내 금융정책/
     경제/금리·환율/증시/국제)에 곧바로 매핑할 수 있도록 한다.
 
-    후보가 전혀 없는 카테고리는 "(해당 분야 수집된 후보 없음 → 중요 신규
-    이슈 없음으로 작성)"이라고 명시하여, AI가 뉴스를 지어내지 않도록 한다.
+    분야별 후보 수를 표시한다. 금리와 환율은 같은 소제목을 사용하므로
+    한쪽의 후보가 없다는 이유로 소제목 전체를 비우도록 지시하지 않는다.
     """
     if not articles:
         return "(수집된 뉴스 후보가 전혀 없습니다. 모든 분야를 '중요 신규 이슈 없음'으로 작성하세요.)"
@@ -117,10 +117,10 @@ def format_news_for_prompt(articles: list[dict]) -> str:
     for category in news_fetcher.CATEGORY_PRIORITY_ORDER:
         section_name = news_fetcher.CATEGORY_TO_REPORT_SECTION.get(category, category)
         cat_articles = by_category.get(category, [])
-        header = f"[{category} — 보고서 소제목: '{section_name}']"
+        header = f"[{category} — 보고서 소제목: '{section_name}' / 후보 {len(cat_articles)}건]"
 
         if not cat_articles:
-            blocks.append(f"{header}\n(해당 분야 수집된 후보 없음 → 중요 신규 이슈 없음으로 작성)")
+            blocks.append(header)
             continue
 
         lines = [header]
@@ -148,8 +148,14 @@ def build_user_prompt(target_date: datetime, articles: list[dict]) -> str:
         f"후보 뉴스입니다. 분야별로 정리되어 있습니다:\n\n"
         f"{news_block}\n\n"
         f"위 후보 목록 안에 있는 뉴스와 사실만 근거로 사용하세요. 후보에 없는 뉴스, 확인되지 않은 "
-        f"수치나 발표를 만들어내지 마세요. 이 후보들 중에서 시스템 프롬프트의 선정 기준과 우선순위에 "
-        f"따라 최종 6~10건(실제로 중요한 뉴스가 부족하면 그 미만도 가능)을 선정하고, 시스템 프롬프트의 "
+        f"수치나 발표를 만들어내지 마세요. 날짜는 위에 표시한 한국시간 발행일로 판단하세요.\n"
+        f"먼저 각 분야에서 관련성이 확인되는 유효 후보를 최소 1건씩 반영하세요. 금리와 환율은 각각 확인하세요. "
+        f"중요도가 낮거나 신규 사건이 아니어도 유효하면 [참고 동향] ★로 작성하세요. "
+        f"이전 보고서가 제공되지 않은 경우 전일에 이미 다뤘다고 추정해 제외하지 마세요. "
+        f"여러 분야에 걸친 동일 이슈는 한 곳에 작성하고 나머지 분야에 교차 참조하세요.\n"
+        f"해당 소제목 전체에 유효한 후보가 없을 때만 '중요 신규 이슈 없음'을 단독으로 쓰세요. "
+        f"제외 사유는 쓰지 마세요. 중복 통합 후 유효한 이슈가 6건 미만일 때만 6건 미만을 허용하며, "
+        f"그 외에는 우선순위에 따라 6~10건을 선정하세요. 시스템 프롬프트의 "
         f"'5. 보고서 구성'에 정의된 형식과 소제목을 정확히 따라 Daily Morning Brief를 Markdown으로 "
         f"작성하세요. 문서 최상단은 반드시 다음 두 줄로 시작해야 합니다:\n"
         f"{REPORT_TITLE_LINE}\n\n**기준일: {date_str}**"
@@ -198,6 +204,15 @@ def generate_report_markdown(target_date: datetime, system_prompt: str) -> str:
         markdown_text = ai_client.generate_text(system_prompt, user_prompt)
     except ai_client.AIClientError as exc:
         raise GenerationFailure(f"AI 보고서 생성 실패: {exc}") from exc
+
+    # 후보가 모두 부적격일 수도 있으므로, 재호출이나 발행 중단 없이 로그로만 알린다.
+    for section in dict.fromkeys(news_fetcher.CATEGORY_TO_REPORT_SECTION.values()):
+        count = sum(news_fetcher.CATEGORY_TO_REPORT_SECTION.get(a["category"]) == section for a in articles)
+        if count and re.search(
+            rf"^###[ \t]+(?:\d+\.[ \t]*)?{re.escape(section)}\s+[* \t-]*중요 신규 이슈 없음",
+            markdown_text, re.MULTILINE,
+        ):
+            print(f"[generate_brief] 확인 필요 [{section}] 후보 {count}건 전달 후 '중요 신규 이슈 없음' 출력")
 
     return markdown_text
 
