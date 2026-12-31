@@ -1,4 +1,4 @@
-"""Daily Morning Brief · 261231 버전3
+"""Daily Morning Brief · 261231 버전4
 
 검색 → 한국시간 기준일 검사 → 기사 내용에 따른 분류 → 중복 제거 →
 후보가 부족한 분야 보완 → 분야별 상위 후보 반환.
@@ -14,6 +14,8 @@ import re
 import urllib.request
 import urllib.error
 import urllib.parse
+import xml.etree.ElementTree as ET
+from http.client import HTTPException
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
@@ -51,6 +53,10 @@ DOMAIN_SOURCE_MAP = {
     "einfomax.co.kr": "연합인포맥스",
     "fsb.or.kr": "저축은행중앙회",
     "newsis.com": "뉴시스",
+    "creditnews.kr": "한국신용신문",
+    "fntimes.com": "한국금융신문",
+    "newdaily.co.kr": "뉴데일리",
+    "korea.kr": "정책브리핑",
     "news1.kr": "뉴스1",
     "seoul.co.kr": "서울신문",
     "mt.co.kr": "머니투데이",
@@ -105,18 +111,32 @@ CATEGORY_QUERIES: dict[str, list[str]] = {
     ],
 }
 
-# 2차는 1차의 날짜·내용 검증과 중복 제거를 모두 통과한 수로 결정한다.
-# 분야별 (보완을 중단할 건수, 추가 검색어). 최악의 경우에도 46 + 9 = 55회.
-SUPPLEMENT_QUERIES = {
-    "저축은행": (3, ["저축은행 업권 경영실적 건전성", "상호저축은행 예금 대출 동향"]),
-    "국내금융정책": (2, ["금융위 금감원 보도자료", "금융당국 가계부채 금융규제"]),
-    "경제": (2, ["국내 경제동향 경기 수출 물가"]),
-    "금리": (2, ["채권시장 국채 금리 동향"]),
-    "환율": (2, ["서울 외환시장 원 달러 환율 마감"]),
-    "증시": (2, ["국내 증시 코스피 코스닥 시황"]),
-    "국제": (2, ["global economy central banks inflation markets"]),
-}
-MAX_SEARCH_REQUESTS = 55
+# KST 00~09시 기사는 UTC로 전날이다. 새벽 기사를 위한 일부 검색만 전날부터 열고,
+# 나머지는 기준일부터 검색한다. 모든 응답은 한국시간 [00:00, 다음날 00:00)으로 재검사한다.
+OVERNIGHT_QUERIES = frozenset({
+    "저축은행 유동성 예대율", "한국은행 금융안정", "한국 소비자물가 CPI",
+    "한국 생산자물가 PPI", "채권시장 시장금리", "달러인덱스 외환시장",
+    "미국 뉴욕증시", "미국 경제지표", "유럽 경제 동향",
+})
+
+# 기본 검색 46개 + 부족한 분야에만 국내 경제지 RSS 최대 6개. 별도 키 불필요.
+MAX_SEARCH_REQUESTS = 52
+RSS_MINIMUM = {"저축은행": 3, "국내금융정책": 2, "경제": 2, "금리": 2, "환율": 2, "증시": 2, "국제": 2}
+# 피드별로 보완할 분야. 실제 분류는 제목과 기사 요약으로 결정한다.
+PUBLISHER_FEEDS = (
+    ("경제", ("저축은행", "국내금융정책", "경제", "금리", "환율"), (
+        ("매일경제", "https://www.mk.co.kr/rss/30100041/"),
+        ("한국경제", "https://www.hankyung.com/feed/economy"),
+    )),
+    ("증시", ("증시", "금리", "환율"), (
+        ("매일경제", "https://www.mk.co.kr/rss/50200011/"),
+        ("한국경제", "https://www.hankyung.com/feed/finance"),
+    )),
+    ("국제", ("국제", "금리", "환율"), (
+        ("매일경제", "https://www.mk.co.kr/rss/30300018/"),
+        ("한국경제", "https://www.hankyung.com/feed/international"),
+    )),
+)
 
 # "주요 뉴스 브리핑"의 6개 하위 카테고리와 위 CATEGORY_QUERIES 키의 매핑.
 # (프롬프트 구성 단계 - generate_brief.py에서 이 매핑을 사용해 후보를 정리한다.)
@@ -215,6 +235,9 @@ def _recency_hour(article: dict) -> int:
 # 검색된 분야는 복수의 주제가 실제로 확인될 때에만 동점 해소에 쓴다.
 # 매체명, 검색어, 날짜 자체는 주제 판정 근거로 사용하지 않는다.
 _NOT_NEWS = re.compile(
+    r"Good\s*Judgment[® ]*\s*Open|Odds\s*(?:&|and)\s*Predictions|Prediction Market|"
+    r"Sunrise and sunset times|Forex Factory|FXMacroData|"
+    r"실질소득\s*계산|(?:금리|물가|대출|소득)\s*계산기|"
     r"오늘의\s*운세|별자리\s*운세|띠별|행운의\s*(?:색|컬러)|역사\s*속\s*오늘|오늘의\s*역사|"
     r"프로배구|배구단|배구\s*리그|V[- ]?리그|프로당구|당구단|세트\s*스코어|"
     r"(?:결승|\d+강|플레이오프)\s*진출|승점\s*\d|완승|완패|역전승|개막전|우승컵|"
@@ -225,7 +248,7 @@ _NOT_NEWS = re.compile(
 _SAVINGS = re.compile(r"저축\s*(?:은행|銀)|상호저축금고|저축\s*뱅크")
 _KOREA = re.compile(r"대한민국|한국(?!경제신문|은행)|국내(?!\s*총생산)|우리나라|우리\s*경제|통계청|\bKorea[n]?\b", re.I)
 _FOREIGN = re.compile(
-    r"미국|중국|일본|유럽|유로존|독일|영국|대만|태국|인도네시아|베트남|중동|아시아|해외|글로벌|"
+    r"미국|중국|일본|유럽|유로존|독일|영국|대만|태국|호주|브라질|인도네시아|베트남|중동|아시아|해외|글로벌|"
     r"(?:^|[\s\[])[美日中英獨미](?=\s|,|·)|"
     r"\b(?:U\.?S|China|Japan|Eurozone|Europe|European|global|world|UK)\b", re.I
 )
@@ -246,13 +269,13 @@ _TOPIC = {
         r"(?<![a-z])(?:DSR|LTV|DTI)(?![a-z])|\b(?:Bank of Korea|Financial Services Commission)\b", re.I
     ),
     "금리": re.compile(
-        r"금리|국고채|국채\s*(?:\d+년물|수익률|선물)|회사채|금융채|채권시장|채권\s*수익률|코픽스|"
+        r"금리|국고채|국채\s*(?:\d+년물|수익률|선물|가\s*(?:상승|하락|혼조|보합|강세|약세))|회사채|금융채|채권시장|채권\s*수익률|코픽스|"
         r"연방준비제도|연준|(?<![a-z])(?:Fed|FOMC|COFIX|SOFR)(?![a-z])|"
         r"interest rates?|rate (?:cuts?|hikes?|decision)|treasury yields?|federal reserve", re.I
     ),
     "환율": re.compile(
         r"환율|외환시장|원화\s*(?:가치|값|강세|약세|절상|절하)|달러당\s*원화|원[ㆍ·/-]?(?:달러|엔화|위안화)|원[ㆍ·/-](?:엔|위안)|"
-        r"(?:달러|엔|위안)[ㆍ·/-]원|달러\s*(?:인덱스|지수|강세|약세)|강달러|약달러|"
+        r"(?:달러|엔|위안)[ㆍ·/-]원|달러화?\s*(?:인덱스|지수|강세|약세|강보합|약보합|보합|혼조|가치)|강달러|약달러|"
         r"(?<![a-z])(?:DXY|USD/?KRW|KRW/?USD)(?![a-z])|dollar index|Korean won", re.I
     ),
     "증시": re.compile(
@@ -261,7 +284,7 @@ _TOPIC = {
         r"기관\s*(?:순매수|순매도|수급)|KOSPI|KOSDAQ|NASDAQ|Dow Jones|S&P\s*500|stock market", re.I
     ),
     "국제": re.compile(
-        r"지정학|국제유가|국제\s*금융|글로벌\s*(?:경제|시장|금융)|무역분쟁|무역전쟁|관세|"
+        r"지정학|국제유가|공습|무력충돌|휴전협상|경제제재|국제\s*금융|글로벌\s*(?:경제|시장|금융)|무역분쟁|무역전쟁|관세|"
         r"중동\s*(?:위기|사태|분쟁|긴장)|호르무즈|원유\s*(?:가격|공급)|중앙은행|일본은행|인민은행|"
         r"(?<![a-z])(?:ECB|BOJ|IMF|OPEC|WTI|PBOC)(?![a-z])|\b(?:geopolitical|tariffs?|central bank|crude oil)\b", re.I
     ),
@@ -287,6 +310,8 @@ def _topics(text: str) -> set[str]:
     found = {cat for cat, rule in _TOPIC.items() if rule.search(text) or rule.search(compact)}
     if _SAVINGS.search(text) or (local and re.search(r"\bsavings banks?\b", text, re.I)):
         found.add("저축은행")
+    if foreign and not local and re.search(r"부동산\s*PF|가계대출|공습|무력충돌", text):
+        found.add("국제")
     if not domestic and not re.search(r"금융위(?!기|험)|금감원|금융감독원|한국은행|한은|기재부|재경부", text):
         found.discard("국내금융정책")
     if _MACRO.search(text) or _MACRO.search(compact):
@@ -307,7 +332,13 @@ def _headline(title: str) -> str:
 def _classify_article(article: dict) -> str | None:
     """제목 우선. 요약에서만 드러나는 업권 이슈도 살리고, 근거 없는 분류는 제외한다."""
     title = _headline(article["title"])
-    if not title.strip() or _NOT_NEWS.search(title):
+    # 제목이나 요약에 KOSPI·금리 등이 등장하는 예측 게임을 뉴스로 분류하지 않는다.
+    host = _host(article.get("url", ""))
+    if any(host == d or host.endswith("." + d) for d in ("gjopen.com", "polymarket.com", "kalshi.com")):
+        return None
+    if not title.strip() or _NOT_NEWS.search(article["title"]):
+        return None
+    if re.match(r"^\[표\]", title) and not re.search(r"\d", title + article["summary"]):
         return None
     if re.search(r"(?:발표|공시)\s*일정\s*$", title) and not _SAVINGS.search(title):
         return None
@@ -325,6 +356,8 @@ def _classify_article(article: dict) -> str | None:
             return None
     if "저축은행" in topics:
         return "저축은행"
+    if "국제" in topics and _FOREIGN.search(title) and not _KOREA.search(title) and re.search(r"부동산\s*PF|가계대출", title):
+        return "국제"
     # 한국은행이 발표한 기준금리·시장지표는 해당 지표로 분류한다.
     if len(topics) > 1 and re.search(r"한국은행|한은|금통위|금융통화위원회", title):
         if "금리" in topics and re.search(r"기준\s*금리", title):
@@ -376,6 +409,9 @@ def _candidate_score(article: dict, category: str) -> float:
     if "등 종합" in article["source"]:
         score += 25.0
 
+    # 기사 요약이 있는 후보를 우선한다. 피드의 관련 기사 목록은 요약으로 쓰지 않는다.
+    if article.get("headline_only"):
+        score -= 100.0
     return score
 
 # ---------------------------------------------------------------------------
@@ -442,6 +478,10 @@ def _parse_published_at(raw: str) -> tuple[datetime | None, str]:
             return datetime.fromtimestamp(int(raw) / 1000, tz=timezone.utc), "ok"
         except (ValueError, OverflowError, OSError):
             pass
+
+    # 매일경제 RSS 등은 RFC 날짜의 오프셋을 +09:00으로 표기한다.
+    # email.utils가 이를 naive로 해석하지 않도록 +0900 형식으로 바꾼다.
+    raw = re.sub(r" ([+-]\d{2}):(\d{2})$", r" \1\2", raw)
 
     # 1) RFC 822/1123 (예: "Tue, 11 Aug 2026 09:00:00 GMT") - Tavily 뉴스 API
     #    문서에 나온 기본 형식이며 RSS/뉴스 API에서도 흔하다.
@@ -521,13 +561,12 @@ def _call_search_api(
     max_results: int = RESULTS_PER_QUERY,
     *,
     category: str = "",
-    supplement: bool = False,
 ) -> list[dict]:
     """
     실제 검색 API 호출부.
 
     검색어에는 주제만 넣고 날짜는 발행일 필드로 제한한다.
-    뉴스 검색으로 부족하면 일반 검색에서 동일한 검증을 거친다.
+    뉴스 검색 결과는 RSS 후보와 동일하게 KST 기준일과 관련성을 검사한다.
 
     다른 검색 API로 교체하려면 이 함수 내부만 수정하면 되고, 이후 파이프라인
     (정규화/날짜 필터/중복 제거/우선순위 정렬)은 그대로 재사용할 수 있다.
@@ -550,11 +589,12 @@ def _call_search_api(
     payload = {
         "api_key": api_key,
         "query": query,
-        "topic": "general" if supplement else "news",
+        "topic": "news",
         "include_published_date": True,
         "filter_by_published_date": True,
-        # 1차는 KST 새벽 기사의 전날 UTC 날짜를 포함한다. 2차는 기준일에 집중한다.
-        "start_date": (target_date - timedelta(days=0 if supplement else 1)).strftime("%Y-%m-%d"),
+        "start_date": (
+            target_date - timedelta(days=int(query in OVERNIGHT_QUERIES))
+        ).strftime("%Y-%m-%d"),
         "end_date": (
             target_date + timedelta(days=1)
         ).strftime("%Y-%m-%d"),
@@ -563,17 +603,14 @@ def _call_search_api(
         "include_raw_content": False,
     }
     # 매체·언어는 가중치로만 사용한다. 해외 원문과 목록 밖의 국내 언론도 허용한다.
-    if not supplement:
-        payload["include_domains"] = list(DOMAIN_SOURCE_MAP) if category == "국제" else [
-            d for d in DOMAIN_SOURCE_MAP if d not in {
-                "bis.org", "imf.org", "oecd.org", "federalreserve.gov", "ecb.europa.eu", "reuters.com"
-            }
-        ]
-        payload["include_domains_mode"] = "prefer"
+    payload["include_domains"] = list(DOMAIN_SOURCE_MAP) if category == "국제" else [
+        d for d in DOMAIN_SOURCE_MAP if d not in {
+            "bis.org", "imf.org", "oecd.org", "federalreserve.gov", "ecb.europa.eu", "reuters.com"
+        }
+    ]
+    payload["include_domains_mode"] = "prefer"
     if category != "국제":
         payload["language"] = "ko"
-        if supplement:
-            payload["country"] = "south korea"  # general에서만 지원
     body = json.dumps(payload).encode("utf-8")
 
     request = urllib.request.Request(
@@ -588,15 +625,71 @@ def _call_search_api(
             data = json.loads(response.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
         raise NewsFetchError(f"검색 API HTTP 오류 (query='{query}'): {exc.code}") from exc
-    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
+    except (OSError, HTTPException, UnicodeError, json.JSONDecodeError) as exc:
         raise NewsFetchError(f"검색 API 호출 실패 (query='{query}'): {exc}") from exc
 
     # Tavily 응답 스키마: {"results": [{"title","url","content","published_date","score"}, ...]}
     # 다른 서비스 사용 시 이 부분만 맞춰 수정하면 된다.
+    if not isinstance(data, dict):
+        raise NewsFetchError("검색 응답의 JSON 형식이 올바르지 않습니다.")
     results = data.get("results") or data.get("articles") or []
     return [r for r in results if isinstance(r, dict)]
 
 # ---------------------------------------------------------------------------
+# RSS는 고정된 공개 피드만 조회한다. API 키를 보내거나 개별 기사 링크를 따라가지 않는다.
+def _feed_text(value: str) -> str:
+    # XML 내부의 CDATA 또는 HTML 조각. 외부 리소스를 로드하지 않는다.
+    return " ".join(html.unescape(re.sub(r"<[^>]{1,500}>", " ", value)).split())
+
+
+def _parse_feed(data: bytes, publisher: str) -> list[dict]:
+    if b"<!DOCTYPE" in data.upper() or b"<!ENTITY" in data.upper():
+        raise ValueError("DTD 또는 엔티티 선언이 있는 피드")
+    root = ET.fromstring(data)
+    if root.tag.rsplit("}", 1)[-1].lower() not in {"rss", "rdf", "feed"}:
+        raise ValueError("RSS/Atom 형식이 아님")
+    results = []
+    for item in root.iter():
+        if item.tag.rsplit("}", 1)[-1] not in {"item", "entry"}:
+            continue
+        nodes = {el.tag.rsplit("}", 1)[-1]: el for el in item}
+        def field(name: str) -> str:
+            return (nodes[name].text or "").strip() if name in nodes else ""
+
+        title = _feed_text(field("title"))
+        link = field("link") or (nodes["link"].get("href", "") if "link" in nodes else "")
+        if not title or not link.startswith(("https://", "http://")) or not _host(link):
+            continue
+        # 게시 시각만 허용한다. 피드 갱신 시각이나 제목에 들어간 날짜로 대체하지 않는다.
+        raw_date = field("pubDate") or field("published") or field("date")
+        if _guess_source_from_url(link) != publisher:
+            continue
+        summary = _feed_text(field("description") or field("summary"))[:600]
+        if not re.search(r"[가-힣]", title):
+            continue
+        if _normalize_title_key(summary) == _normalize_title_key(title):
+            summary = ""
+        results.append({"title": title, "source": publisher, "published_date": raw_date,
+                        "url": link, "content": summary, "headline_only": not bool(summary)})
+    return results
+
+
+def _read_feed(url: str, publisher: str, timeout: int) -> list[dict]:
+    req = urllib.request.Request(url, headers={
+        "User-Agent": "DailyMorningBrief/4.0 RSS Reader",
+        "Accept": "application/rss+xml, application/atom+xml, application/xml, text/xml",
+    })
+    try:
+        limit = 2 * 1024 * 1024
+        with urllib.request.urlopen(req, timeout=min(8, timeout)) as response:
+            data = response.read(limit + 1)
+        if len(data) > limit:
+            raise ValueError("RSS 크기 제한 초과")
+        return _parse_feed(data, publisher)
+    except (OSError, HTTPException, ET.ParseError, ValueError, LookupError) as exc:
+        raise NewsFetchError(f"RSS 읽기 실패 ({_host(url)}): {type(exc).__name__}") from exc
+
+
 # 메인 엔트리
 # ---------------------------------------------------------------------------
 
@@ -606,9 +699,10 @@ def _unique_by_category(eligible: list[dict]) -> dict[str, list[dict]]:
     seen_urls: set[str] = set()
     by_title: dict[str, dict] = {}
     sources: dict[str, list[str]] = {}
-    for item in sorted(eligible, key=lambda a: _candidate_score(a, a["category"]), reverse=True):
+    for item in sorted(eligible, key=lambda a: (not a.get("headline_only", False),
+                                                _candidate_score(a, a["category"])), reverse=True):
         url = item["url"].split("#", 1)[0]
-        key = _normalize_title_key(item["title"])
+        key = _normalize_title_key(_headline(item["title"]).split(" < ", 1)[0])
         if not key or (url and url in seen_urls):
             continue
         if url:
@@ -640,36 +734,47 @@ def fetch_news_for_date(target_date: datetime, timeout: int = 20) -> list[dict]:
     rejected: Counter[str] = Counter()
     moved: Counter[tuple[str, str]] = Counter()
     attempted = failed = 0
-    stop_search = False
+    stop_tavily = False
+    stopped_feeds: set[str] = set()
 
-    def collect(category: str, query: str, supplement: bool = False) -> None:
-        nonlocal attempted, failed, stop_search
-        if stop_search or attempted >= MAX_SEARCH_REQUESTS:
+    def collect(category: str, query: str, *, feed_url: str = "", publisher: str = "") -> None:
+        nonlocal attempted, failed, stop_tavily
+        if attempted >= MAX_SEARCH_REQUESTS:
+            return
+        if (not feed_url and stop_tavily) or (feed_url and _host(feed_url) in stopped_feeds):
             return
         attempted += 1
         try:
-            results = _call_search_api(
-                query, timeout=timeout, target_date=target_date,
-                max_results=RESULTS_BY_CATEGORY.get(category, RESULTS_PER_QUERY),
-                category=category, supplement=supplement,
-            )
+            if feed_url:
+                results = _read_feed(feed_url, publisher, timeout)
+            else:
+                results = _call_search_api(
+                    query, timeout=timeout, target_date=target_date,
+                    max_results=RESULTS_BY_CATEGORY.get(category, RESULTS_PER_QUERY), category=category,
+                )
         except NewsFetchError as exc:
             failed += 1
             print(f"[news_fetcher] 경고: {query!r} 검색 실패 - {exc}")
-            # 인증·사용량 제한이면 같은 요청을 반복하지 않는다. 이미 받은 후보는 보존한다.
-            if isinstance(exc.__cause__, urllib.error.HTTPError) and exc.__cause__.code in {401, 402, 429, 432}:
-                stop_search = True
-                print("[news_fetcher] 인증 또는 사용량 제한으로 남은 검색을 중지합니다.")
+            err = exc.__cause__
+            if feed_url:
+                if not isinstance(err, urllib.error.HTTPError) or err.code in {401, 403, 429}:
+                    stopped_feeds.add(_host(feed_url))
+            elif isinstance(err, urllib.error.HTTPError) and err.code in {401, 402, 429, 432}:
+                stop_tavily = True
+                print("[news_fetcher] 인증 또는 사용량 제한으로 남은 Tavily 검색을 중지합니다.")
             return
 
         for result in results:
             article = _normalize_article(result, category)
+            if result.get("headline_only"):
+                article["headline_only"] = True
             if _is_naver_blog_url(article["url"]):
                 reasons["네이버 블로그"] += 1
                 continue
             received[category] += 1
             raw = article["published_at_raw"]
-            print(f"[news_fetcher]   - [{category}] {article['title'][:60]!r} / {raw!r}")
+            if not feed_url:
+                print(f"[news_fetcher]   - [{category}] {article['title'][:60]!r} / {raw!r}")
             dt, reason = _parse_published_at(raw)
             if dt is None:
                 reasons["published_date 없음" if reason == "no_raw" else "날짜 파싱 실패"] += 1
@@ -699,20 +804,44 @@ def fetch_news_for_date(target_date: datetime, timeout: int = 20) -> list[dict]:
 
     groups = _unique_by_category(eligible)
     first_count = attempted
-    for category, (minimum, queries) in SUPPLEMENT_QUERIES.items():
-        for query in queries:
-            if stop_search or attempted >= MAX_SEARCH_REQUESTS or len(groups[category]) >= minimum:
-                break
-            before = len(groups[category])
-            collect(category, query, supplement=True)
-            groups = _unique_by_category(eligible)
-            print(f"[news_fetcher] 보완 검색 [{category}] {query!r} 중복 제거 후 {before}건 → {len(groups[category])}건")
+    all_tavily_failed = (first_count == failed)
+    print(f"[news_fetcher] Tavily 1차 결과 {received.total()}건 / 기준일 {on_date.total()}건 / "
+          f"재분류·중복 제거 후 {sum(map(len, groups.values()))}건")
+    # '후보 개수'만으로는 장 마감·오후 보도를 놓칠 수 있으므로 시각 분포도 확인한다.
+    def needs_more(category: str) -> bool:
+        items = groups[category]
+        return (len(items) < RSS_MINIMUM[category]
+                or not any(_recency_hour(a) >= 9 for a in items))
 
-    print(f"[news_fetcher] 검색 요청 {attempted}회 (1차 {first_count}회, 보완 {attempted-first_count}회, 실패 {failed}회)")
+    def supplement(category: str, label: str, url: str, publisher: str = "") -> None:
+        nonlocal groups
+        start = attempted
+        before = on_date.total()
+        old = sum(map(len, groups.values()))
+        collect(category, label, feed_url=url, publisher=publisher)
+        if start == attempted:
+            return
+        groups = _unique_by_category(eligible)
+        print(f"[news_fetcher] 보완 검색 [{label}] 기준일 {on_date.total()-before}건 / "
+              f"중복 제거 후 전체 순증 {sum(map(len, groups.values()))-old}건")
+
+    # 피드 1개를 읽을 때마다 분야별 건수와 시각을 다시 검사한다.
+    for section, categories, feeds in PUBLISHER_FEEDS:
+        for publisher, url in feeds:
+            if not any(needs_more(cat) for cat in categories):
+                break
+            supplement(section, publisher + " " + section, url, publisher)
+
+    print(f"[news_fetcher] 검색 요청 {attempted}회 (Tavily {first_count}회, RSS {attempted-first_count}회, 실패 {failed}회)")
     if failed == attempted:
         raise NewsFetchError("모든 뉴스 검색 요청이 실패했습니다. 검색 API 설정 및 사용량을 확인하세요.")
 
+    if all_tavily_failed and not eligible:
+        raise NewsFetchError("Tavily 요청 전면 실패 후 RSS에서도 기준일 후보를 확보하지 못했습니다.")
     date_counts.setdefault(target_date.date().isoformat(), 0)
+    print(f"[news_fetcher] 기준일 후보 (중복 제거 후) KST 00~09시 미만 "
+          f"{sum(_recency_hour(a) < 9 for items in groups.values() for a in items)}건 / "
+          f"09~24시 미만 {sum(_recency_hour(a) >= 9 for items in groups.values() for a in items)}건")
     print(
         "[news_fetcher] 날짜별 수집 건수 (KST, 날짜필터·중복제거 전): "
         + ", ".join(f"{day} {count}건" for day, count in sorted(date_counts.items()))
@@ -758,6 +887,7 @@ def fetch_news_for_date(target_date: datetime, timeout: int = 20) -> list[dict]:
         count = sum(1 for a in final_candidates if a["category"] == cat)
         print(f"[news_fetcher]   - {cat}: {count}건")
 
+    print(f"[news_fetcher] RSS 제목만 확보된 후보: {sum(bool(a.get('headline_only')) for a in final_candidates)}건")
     for article in final_candidates:
         print(
             f"[news_fetcher] AI 전달 [{article['category']}] {article['published_at']} / "
