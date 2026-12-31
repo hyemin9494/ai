@@ -278,9 +278,36 @@
     markedDelRendererConfigured = true;
   }
 
+  // '주요 뉴스 브리핑' 구간에서 '제목:'으로 명시한 줄만 기존 h4 형식으로 표시한다.
+  // 목록 중간의 두 번째 기사도 출처·날짜와 분리된다. 저장된 보고서는 바꾸지 않는다.
+  function normalizeNewsTitles(mdText) {
+    var inNews = false;
+    return mdText.replace(/^[^\r\n]+/gm, function (line) {
+      if (/^ {0,3}#{1,2}[ \t]/.test(line)) {
+        inNews = /^ {0,3}##\s+(?:\*\*)?주요\s+뉴스\s+브리핑(?:\*\*)?\s*#*\s*$/.test(line);
+        return line;
+      }
+      if (!inNews) return line;
+
+      var field = line.replace(/^ {0,3}(?:(?:[-*+•]|\d+[.)]|####)\s+)?/, "");
+      var label = /^(\*\*|__)?제목\s*(\*\*|__)?\s*[:：]/.exec(field);
+      if (!label) return line;
+
+      var title = field.slice(label[0].length).trim();
+      // **제목:** 본문, **제목**: 본문, **제목: 본문** 모두 지원한다.
+      var mark = label[1];
+      if (mark && !label[2]) {
+        if (title.startsWith(mark)) title = title.slice(2).trim();
+        else if (title.endsWith(mark)) title = title.slice(0, -2).trim();
+      }
+      return title ? "#### " + title : line;
+    });
+  }
+
   function renderMarkdown(mdText) {
     if (window.marked && typeof window.marked.parse === "function") {
       configureMarkedRendererOnce();
+      mdText = normalizeNewsTitles(mdText);
       return window.marked.parse(escapeTildesForMarked(mdText), { headerIds: false, mangle: false });
     }
     // Fallback: no markdown library available (e.g. offline / CDN blocked).
